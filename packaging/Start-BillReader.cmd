@@ -3,6 +3,7 @@ rem Watch the sites.csv beside this file, from a copy of the program on this com
 rem Put this folder (the exes, _internal, models, sites.csv, plugins) in a synced SharePoint folder:
 rem the program is copied to %LOCALAPPDATA%\BillReader\app, and only files that changed are copied again,
 rem so replacing the program here updates everyone the next time they start it.
+rem A copy of the database is kept in BillReader-state beside sites.csv, so another computer can carry on.
 rem Folder and Master in sites.csv may be relative to sites.csv (..\Electricity\North) or use %USERPROFILE%.
 setlocal
 set "HERE=%~dp0"
@@ -26,5 +27,5 @@ if not exist "%APP%\TaipowerBillReaderCLI.exe" (
     exit /b 1
 )
 
-"%APP%\TaipowerBillReaderCLI.exe" watch "%HERE%sites.csv" %*
+"%APP%\TaipowerBillReaderCLI.exe" watch "%HERE%sites.csv" --share-state %*
 if errorlevel 1 pause

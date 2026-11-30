@@ -204,8 +204,10 @@ class Watcher:
         retry: float = 300,
         attempts: int = 3,
         clock: Callable[[], float] = time.time,
+        shared: SharedState | None = None,
     ) -> None:
         self.sites = {site.name: site for site in sites}
+        self.shared = shared
         self.state = state
         self.reader = reader
         self.settle = settle
@@ -493,6 +495,8 @@ class Watcher:
                 self.dirty.discard(key)
                 self.written[key] = clock
                 self.retry_at.pop(key, None)
+                if self.shared is not None:
+                    self.shared.save(self.db)
             else:
                 self.retry_at[key] = clock + self.retry
 
@@ -553,6 +557,8 @@ class Watcher:
         self.write_masters(now=True)
 
     def close(self) -> None:
+        if self.shared is not None:
+            self.shared.save(self.db, force=True)
         self.db.close()
 
 
@@ -689,6 +695,86 @@ class RunningElsewhere:
             pass
 
 
+class SharedState:
+    """A copy of the database beside sites.csv, BillReader-state\\watch.db, so another computer can carry on.
+
+    The database itself stays on this computer: OneDrive syncing a database while
+    it is written breaks it. The copy is made whole in a temporary file and put in
+    place in one step, at most every ``every`` seconds after a master is written,
+    and when the watcher stops. A computer with no database of its own starts from
+    the copy; one with its own keeps it.
+    """
+
+    def __init__(self, sites: Path, every: float = 600, computer: str | None = None,
+                 clock: Callable[[], float] = time.time) -> None:
+        self.folder = sites.resolve().parent / "BillReader-state"
+        self.copy = self.folder / "watch.db"
+        self.note = self.folder / "watch.json"
+        self.every, self.clock = every, clock
+        self.computer = computer or os.environ.get("COMPUTERNAME") or platform.node()
+        self.saved = float("-inf")
+
+    def _saved_by(self) -> dict[str, Any]:
+        try:
+            return json.loads(self.note.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+
+    def restore(self, database: Path) -> None:
+        """Starts ``database`` from the copy when this computer has none; warns when the copy is newer than its own."""
+        if not self.copy.is_file():
+            return
+        note = self._saved_by()
+        by, at = note.get("computer", "?"), float(note.get("saved", 0) or 0)
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(at)) if at else "?"
+        if database.exists():
+            if by.lower() != self.computer.lower() and at > database.stat().st_mtime:
+                log.warning("%s saved %s at %s, after this computer's database was last used; this computer's is "
+                            "kept. To carry on from %s's instead, stop, delete %s and start again",
+                            by, self.copy, when, by, database)
+            return
+        try:
+            source = sqlite3.connect(f"{self.copy.as_uri()}?mode=ro", uri=True)
+            try:
+                if source.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                    raise sqlite3.DatabaseError("quick_check failed")
+                database.parent.mkdir(parents=True, exist_ok=True)
+                target = sqlite3.connect(database)
+                try:
+                    source.backup(target)
+                finally:
+                    target.close()
+            finally:
+                source.close()
+        except sqlite3.Error as error:
+            database.unlink(missing_ok=True)
+            log.warning("cannot carry on from %s (%s); starting with an empty database", self.copy, error)
+            return
+        log.info("Carrying on from %s, saved by %s at %s", self.copy, by, when)
+
+    def save(self, db: sqlite3.Connection, *, force: bool = False) -> None:
+        if not force and self.clock() - self.saved < self.every:
+            return
+        temp = self.folder / "~$watch.db.tmp"
+        try:
+            self.folder.mkdir(parents=True, exist_ok=True)
+            temp.unlink(missing_ok=True)
+            target = sqlite3.connect(temp)
+            try:
+                target.execute("PRAGMA journal_mode=OFF")  # no journal file beside it for OneDrive to pick up
+                db.backup(target)
+            finally:
+                target.close()
+            os.replace(temp, self.copy)
+            note = self.note.with_name("~$watch.json.tmp")
+            note.write_text(json.dumps({"computer": self.computer, "saved": self.clock()}), encoding="utf-8")
+            os.replace(note, self.note)
+        except (OSError, sqlite3.Error) as error:  # as when OneDrive holds the file: tried again next time
+            log.warning("cannot save %s: %s", self.copy, error)
+            return
+        self.saved = self.clock()
+
+
 def default_state(sites: Path) -> Path:
     """Kept on this computer: a database in a synced folder is a database OneDrive breaks."""
     base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
@@ -721,6 +807,8 @@ def main(argv: Iterable[str] | None = None) -> int:
                         help="while bills keep coming, seconds between writes of a master (default 1800)")
     parser.add_argument("--retry", type=float, default=300, help="seconds before a master that could not be written is tried again (default 300)")
     parser.add_argument("--attempts", type=int, default=3, help="tries for a file that fails to read (default 3)")
+    parser.add_argument("--share-state", action="store_true",
+                        help="keep a copy of the database beside sites.csv, for another computer to carry on from")
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     sites = load_sites(args.sites)
@@ -740,8 +828,11 @@ def main(argv: Iterable[str] | None = None) -> int:
             log.warning("%s: the plugin %s is in the bill folder: whoever can change that folder can run code here",
                         site.name, site.plugin)
     with SingleInstance(state), RunningElsewhere(args.sites):
+        shared = SharedState(args.sites) if args.share_state else None
+        if shared is not None:
+            shared.restore(state / "watch.db")
         watcher = Watcher(sites, state, settle=args.settle, write_every=args.write_every,
-                          quiet=args.quiet, retry=args.retry, attempts=args.attempts)
+                          quiet=args.quiet, retry=args.retry, attempts=args.attempts, shared=shared)
         log.info("Watching %d site(s); state in %s", len(sites), state)
         for site in sites:
             log.info("%s: %s -> %s", site.name, site.folder, site.master)

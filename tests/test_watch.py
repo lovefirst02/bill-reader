@@ -1,5 +1,6 @@
 import os
 import shutil
+import sqlite3
 import tempfile
 import time
 import unittest
@@ -459,6 +460,93 @@ class RunningElsewhereTests(unittest.TestCase):
             before = running.mine["seen"]
             time.sleep(0.2)
             self.assertGreater(running.mine["seen"], before)
+
+
+class SharedStateTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.folder, True)
+        self.sites = self.folder / "share" / "sites.csv"
+        self.sites.parent.mkdir()
+        self.sites.write_text("", encoding="utf-8")
+        self.now = 1_000_000.0
+
+    def shared(self, computer="PC-A"):
+        return bill_watch.SharedState(self.sites, computer=computer, clock=lambda: self.now)
+
+    def database(self, path, rows=("a.pdf",)):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        db = sqlite3.connect(path)
+        db.execute("CREATE TABLE IF NOT EXISTS files (path TEXT)")
+        db.executemany("INSERT INTO files VALUES (?)", [(row,) for row in rows])
+        db.commit()
+        return db
+
+    def paths(self, path):
+        db = sqlite3.connect(path)
+        try:
+            return [row[0] for row in db.execute("SELECT path FROM files ORDER BY path")]
+        finally:
+            db.close()
+
+    def test_another_computer_with_no_database_carries_on_from_the_copy(self):
+        db = self.database(self.folder / "a" / "watch.db", ["a.pdf", "b.pdf"])
+        self.shared("PC-A").save(db, force=True)
+        db.close()
+        copy = self.sites.parent / "BillReader-state" / "watch.db"
+        self.assertTrue(copy.is_file())
+        self.assertFalse(list(copy.parent.glob("~$*")))  # made whole aside, then put in place
+        local = self.folder / "b" / "watch.db"
+        with self.assertLogs("bill_reader.watch", "INFO") as logs:
+            self.shared("PC-B").restore(local)
+        self.assertEqual(self.paths(local), ["a.pdf", "b.pdf"])
+        self.assertIn("PC-A", "\n".join(logs.output))
+
+    def test_copies_are_made_at_most_every_ten_minutes_unless_stopping(self):
+        db = self.database(self.folder / "a" / "watch.db")
+        shared = self.shared()
+        shared.save(db)
+        db.execute("INSERT INTO files VALUES ('later.pdf')")
+        db.commit()
+        self.now += 60
+        shared.save(db)
+        copy = shared.copy
+        self.assertEqual(self.paths(copy), ["a.pdf"])
+        self.now += 600
+        shared.save(db)
+        self.assertEqual(self.paths(copy), ["a.pdf", "later.pdf"])
+        db.execute("INSERT INTO files VALUES ('last.pdf')")
+        db.commit()
+        shared.save(db, force=True)
+        self.assertEqual(self.paths(copy), ["a.pdf", "last.pdf", "later.pdf"])
+        db.close()
+
+    def test_a_computer_keeps_its_own_database_and_is_told_when_the_copy_is_newer(self):
+        local = self.folder / "b" / "watch.db"
+        self.database(local, ["mine.pdf"]).close()
+        os.utime(local, (self.now - 3600, self.now - 3600))
+        db = self.database(self.folder / "a" / "watch.db", ["theirs.pdf"])
+        self.shared("PC-A").save(db, force=True)
+        db.close()
+        with self.assertLogs("bill_reader.watch", "WARNING") as logs:
+            self.shared("PC-B").restore(local)
+        self.assertEqual(self.paths(local), ["mine.pdf"])
+        self.assertIn(str(local), "\n".join(logs.output))
+
+    def test_a_broken_copy_leaves_an_empty_start(self):
+        copy = self.sites.parent / "BillReader-state" / "watch.db"
+        copy.parent.mkdir()
+        copy.write_bytes(b"not a database")
+        local = self.folder / "b" / "watch.db"
+        with self.assertLogs("bill_reader.watch", "WARNING"):
+            self.shared("PC-B").restore(local)
+        self.assertFalse(local.exists())
+
+    def test_the_watcher_saves_a_copy_when_it_stops(self):
+        shared = self.shared()
+        watcher = Watcher([Site("A", self.folder / "bills", self.folder / "m.xlsx")], self.folder / "state", shared=shared)
+        watcher.close()
+        self.assertTrue(shared.copy.is_file())
 
 
 if __name__ == "__main__":
