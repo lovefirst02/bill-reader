@@ -1,3 +1,4 @@
+import os
 import tempfile
 import time
 import unittest
@@ -306,6 +307,17 @@ class EvidenceSitesTests(unittest.TestCase):
         site = self.sites("C:\\evidence\\a")
         self.assertEqual((site.evidence, site.in_place), (Path("C:\\evidence\\a").resolve(), False))
         self.assertEqual((self.sites("").evidence, self.sites("N").evidence), (None, None))
+
+    def test_a_folder_may_be_relative_to_sites_csv_or_use_variables_like_folder_and_master(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {"MARKED_HOME": "D:\\Marked"}):
+            path = Path(folder) / "tools" / "sites.csv"
+            path.parent.mkdir()
+            path.write_text("Site,Folder,Master,Enabled,Evidence\n"
+                            "A,..\\bills,..\\m.xlsx,Y,..\\marked\n"
+                            "B,C:\\b,C:\\m.xlsx,Y,%MARKED_HOME%\\b\n", encoding="utf-8")
+            a, b = load_sites(path)
+            self.assertEqual(a.evidence, (Path(folder) / "marked").resolve())
+            self.assertEqual(b.evidence, Path("D:/Marked/b"))
 
     def test_a_folder_inside_the_watched_one_is_refused(self):
         with self.assertRaises(SystemExit) as stopped:
