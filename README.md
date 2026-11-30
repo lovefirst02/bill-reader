@@ -35,6 +35,7 @@ uv run bill-reader watch sites.csv --once    # 讀完新的、寫完主表就結
 ```
 
 - 一行一個 Site，子資料夾也會看。`Master` 相同的 Site 寫進同一份主表。`Enabled` 填 `N` 就略過這行。
+- `Folder` 和 `Master` 可以寫相對路徑（以 `sites.csv` 所在的資料夾為準，例如 `..\Electricity\North`），也可以用環境變數（例如 `%USERPROFILE%\Company\North - Electricity`）。這樣同一份 `sites.csv` 放在 SharePoint 上，每個人的電腦都能用。啟動時資料夾找不到就停止，並列出解讀後的完整路徑。
 - 每個 Site 一個掃描執行緒；帳單由同一個讀取器依序讀，模型只載入一次。
 - 檔案要 30 秒（`--settle`）沒變動才讀，避免讀到 OneDrive 還沒下載完的檔案。搬移或改名、內容沒變的檔案不重讀。讀失敗的檔案最多試 3 次（`--attempts`）。
 - 新帳單讀完、2 分鐘（`--quiet`）沒有再讀到新的，就寫進主表。檔案持續進來時，每 30 分鐘（`--write-every`）也寫一次，不必等全部讀完。
@@ -95,6 +96,31 @@ schtasks /Create /TN "Taipower Bill Watch" /SC ONLOGON /RL LIMITED /TR "\"C:\App
 ```
 
 停止：工作管理員結束 `TaipowerBillReader.exe`，或 `schtasks /End /TN "Taipower Bill Watch"`。讀到一半停掉沒關係，下次會從沒讀完的檔案繼續。
+
+### 把程式放在 SharePoint 給大家用
+
+把 exe 的資料夾（連同 `sites.csv` 和 plugin）放在 SharePoint 同步的資料夾，帳單和主表放在另一個資料夾：
+
+```
+Company\
+  BillReader\              ← exe 的資料夾
+    Start-BillReader.cmd
+    sites.csv
+    landlord.py
+  Electricity\
+    North\Bills\...
+    North\North.xlsx
+```
+
+```csv
+Site,Folder,Master,Enabled,Plugin
+North,..\Electricity\North\Bills,..\Electricity\North\North.xlsx,Y,landlord.py
+```
+
+- 雙擊 `Start-BillReader.cmd`：程式先複製到這台電腦的 `%LOCALAPPDATA%\BillReader\app`（只複製有變動的檔案），再監看旁邊的 `sites.csv`。不從同步資料夾直接執行，避免 OneDrive 在執行中更新或還沒下載完整。換掉 SharePoint 上的程式，大家下次啟動就是新版。
+- 監看時，`sites.csv` 旁邊會有一個 `BillReader.running`，記著哪台電腦在監看，每 10 分鐘更新。另一台電腦啟動時看到它，就停止並說明是哪台電腦。程式結束時刪除；當掉留下的，30 分鐘沒更新就不算數，也可以手動刪掉。
+- 同步要幾十秒，兩台電腦幾乎同時啟動仍可能都開起來。這只是防呆：還是指定一台常開的電腦負責監看，其他人只放帳單、看主表。
+- 兩個資料夾在不同的 SharePoint 文件庫時，每個人都要用「同步」把兩個文件庫同步到本機，相對路徑才會一樣；有人用「新增捷徑到我的檔案」時路徑不同，改用 `%USERPROFILE%\...`。
 
 ## 一頁怎麼被讀
 

@@ -384,6 +384,82 @@ class SitesTests(unittest.TestCase):
         for text in ("line 2", "line 3", "line 4"):
             self.assertIn(text, str(stopped.exception))
 
+    def test_folder_and_master_may_be_relative_to_sites_csv_or_use_variables(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {"BILLS_HOME": "D:\\Shared"}):
+            tools = Path(folder) / "BillReader"
+            tools.mkdir()
+            path = tools / "sites.csv"
+            path.write_text("Site,Folder,Master,Enabled\nA,..\\Electricity\\North,..\\Electricity\\master.xlsx,Y\n"
+                            "B,%BILLS_HOME%\\South,C:\\m.xlsx,Y\n", encoding="utf-8")
+            a, b = load_sites(path)
+            self.assertEqual(a.folder, (Path(folder) / "Electricity" / "North").resolve())
+            self.assertEqual(a.master, (Path(folder) / "Electricity" / "master.xlsx").resolve())
+            self.assertEqual(b.folder, Path("D:/Shared/South"))
+            self.assertEqual(b.master, Path("C:/m.xlsx"))
+
+    def test_a_variable_this_computer_lacks_is_named(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("NO_SUCH_PLACE", None)
+            with self.assertRaises(SystemExit) as stopped:
+                self.sites_of("Site,Folder,Master,Enabled\nA,%NO_SUCH_PLACE%\\a,C:\\m.xlsx,Y\n")
+        self.assertIn("line 2", str(stopped.exception))
+        self.assertIn("%NO_SUCH_PLACE%", str(stopped.exception))
+
+    def test_folders_this_computer_lacks_are_named_as_resolved(self):
+        with tempfile.TemporaryDirectory() as folder:
+            here = Site("A", Path(folder), Path(folder) / "m.xlsx")
+            gone = Site("B", Path(folder) / "gone", Path(folder) / "away" / "m.xlsx")
+            self.assertEqual(bill_watch.missing_paths([here]), [])
+            problems = bill_watch.missing_paths([here, gone])
+            self.assertEqual(len(problems), 2)
+            self.assertIn(str(Path(folder) / "gone"), problems[0])
+            self.assertIn(str(Path(folder) / "away"), problems[1])
+
+
+class RunningElsewhereTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.folder, True)
+        self.sites = self.folder / "sites.csv"
+        self.sites.write_text("", encoding="utf-8")
+        self.now = 1_000_000.0
+
+    def running(self, computer):
+        return bill_watch.RunningElsewhere(self.sites, computer=computer, clock=lambda: self.now)
+
+    def test_a_second_computer_is_stopped_and_told_which_one_watches(self):
+        with self.running("PC-A"):
+            note = self.folder / "BillReader.running"
+            self.assertTrue(note.exists())
+            with self.assertRaises(SystemExit) as stopped:
+                with self.running("PC-B"):
+                    pass
+            self.assertIn("PC-A", str(stopped.exception))
+            self.assertIn(str(note), str(stopped.exception))
+        self.assertFalse(note.exists())  # gone once the watcher stops
+
+    def test_a_note_not_rewritten_for_long_is_from_a_watcher_that_is_gone(self):
+        first = self.running("PC-A")
+        first.mine = {"computer": "PC-A", "pid": 1, "started": self.now}
+        first._write()  # left behind by a watcher that crashed
+        self.now += 1801
+        with self.running("PC-B"):
+            self.assertIn("PC-B", (self.folder / "BillReader.running").read_text(encoding="utf-8"))
+
+    def test_this_computers_own_note_does_not_stop_it(self):
+        first = self.running("PC-A")
+        first.mine = {"computer": "PC-A", "pid": 1, "started": self.now}
+        first._write()
+        with self.running("pc-a"):
+            pass
+
+    def test_the_note_is_rewritten_while_watching(self):
+        running = bill_watch.RunningElsewhere(self.sites, refresh=0.05, computer="PC-A")
+        with running:
+            before = running.mine["seen"]
+            time.sleep(0.2)
+            self.assertGreater(running.mine["seen"], before)
+
 
 if __name__ == "__main__":
     unittest.main()

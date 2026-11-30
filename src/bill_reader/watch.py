@@ -3,7 +3,8 @@
     bill-reader watch sites.csv
     bill-reader watch sites.csv --once
 
-sites.csv has one row per site: Site, Folder, Master, Enabled, and optionally
+sites.csv has one row per site: Site, Folder, Master, Enabled (Folder and Master
+may be relative to sites.csv or use %VARIABLES%), and optionally
 Plugin, a .py file that reads the site's own kind of bill (plugin.py). Subfolders
 are watched too. Each site has its own scanner thread; the bills are read one at a
 time by one reader, so the models are loaded once. What was read is kept in a
@@ -21,7 +22,9 @@ import hashlib
 import json
 import logging
 import os
+import platform
 import queue
+import re
 import sqlite3
 import sys
 import threading
@@ -59,6 +62,28 @@ def _read_text(path: Path) -> str:
         return data.decode("cp950")
 
 
+_UNSET = re.compile(r"%[^%\\/]+%")  # what os.path.expandvars leaves: a variable this computer lacks
+
+
+def site_path(text: str, base: Path) -> Path:
+    """A Folder or Master: %VARIABLES% filled in, and a relative path taken from sites.csv's folder.
+
+    So one sites.csv in a synced folder fits every computer, whose user names differ.
+    """
+    return (base / os.path.expandvars(text)).resolve()
+
+
+def missing_paths(sites: Iterable[Site]) -> list[str]:
+    """Folders a site needs that this computer lacks, with the paths as resolved, to see which part is off."""
+    problems = []
+    for site in sites:
+        if not site.folder.is_dir():
+            problems.append(f"{site.name}: Folder not found: {site.folder}")
+        if not site.master.parent.is_dir():
+            problems.append(f"{site.name}: the folder of Master not found: {site.master.parent}")
+    return problems
+
+
 def load_sites(path: Path) -> list[Site]:
     rows = list(csv.DictReader(_read_text(path).splitlines()))
     sites: list[Site] = []
@@ -74,10 +99,13 @@ def load_sites(path: Path) -> list[Site]:
             problems.append(f"line {line}: Enabled should be Y or N, not {enabled!r}")
             continue
         name, folder, master = row.get("site", ""), row.get("folder", ""), row.get("master", "")
+        unknown = sorted(set(_UNSET.findall(os.path.expandvars(folder) + os.path.expandvars(master))))
         if not (name and folder and master):
             problems.append(f"line {line}: Site, Folder and Master are all needed")
         elif not master.lower().endswith(".xlsx"):
             problems.append(f"line {line}: Master should be an .xlsx file")
+        elif unknown:
+            problems.append(f"line {line}: no such environment variable: {', '.join(unknown)}")
         elif any(site.name == name for site in sites):
             problems.append(f"line {line}: site {name} is listed twice")
         elif (plugin := row.get("plugin", "")) and not plugin.lower().endswith(".py"):
@@ -85,7 +113,8 @@ def load_sites(path: Path) -> list[Site]:
         elif plugin and not (path.parent / plugin).is_file():
             problems.append(f"line {line}: Plugin {plugin} not found")
         else:
-            sites.append(Site(name, Path(folder), Path(master), (path.parent / plugin).resolve() if plugin else None))
+            sites.append(Site(name, site_path(folder, path.parent), site_path(master, path.parent),
+                              (path.parent / plugin).resolve() if plugin else None))
     if problems:
         raise SystemExit(f"{path}:\n  " + "\n  ".join(problems))
     if not sites:
@@ -443,6 +472,80 @@ class SingleInstance:
         self.handle.close()
 
 
+class RunningElsewhere:
+    """A note beside sites.csv, BillReader.running, that says which computer watches; for a shared sites.csv.
+
+    SingleInstance only sees this computer: two people opening the same sites.csv
+    from a synced folder would each keep a database, read every bill and write
+    the same masters. The note is rewritten every ``refresh`` seconds; one not
+    rewritten for ``stale`` seconds is from a watcher that is gone. The sync's
+    delay leaves a short window, so this guards against a slip, not a race.
+    """
+
+    def __init__(self, sites: Path, refresh: float = 600, stale: float = 1800,
+                 computer: str | None = None, clock: Callable[[], float] = time.time) -> None:
+        self.path = sites.resolve().parent / "BillReader.running"
+        self.refresh, self.stale, self.clock = refresh, stale, clock
+        self.computer = computer or os.environ.get("COMPUTERNAME") or platform.node()
+        self.mine: dict[str, Any] = {}
+        self.stop = threading.Event()
+        self.thread: threading.Thread | None = None
+
+    def other(self) -> dict[str, Any] | None:
+        """The note of a watcher on another computer that is still there."""
+        try:
+            note = json.loads(self.path.read_text(encoding="utf-8"))
+            seen = float(note["seen"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        if note.get("computer", "").lower() == self.computer.lower():
+            return None  # this computer's own, left by a watcher that stopped; SingleInstance covers this computer
+        return note if self.clock() - seen < self.stale else None
+
+    def _write(self) -> None:
+        self.mine["seen"] = self.clock()
+        temp = self.path.with_name(f"~${self.path.stem}.tmp")
+        temp.write_text(json.dumps(self.mine, ensure_ascii=False), encoding="utf-8")
+        os.replace(temp, self.path)
+
+    def __enter__(self) -> "RunningElsewhere":
+        note = self.other()
+        if note is not None:
+            since = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(note.get("started", note["seen"]))))
+            raise SystemExit(
+                f"{note.get('computer')} ({note.get('user', '?')}) has watched these sites since {since}; "
+                f"only one computer should. If it no longer does, delete {self.path}")
+        self.mine = {"computer": self.computer, "user": os.environ.get("USERNAME", ""), "pid": os.getpid(),
+                     "started": self.clock()}
+        try:
+            self._write()
+        except OSError as error:  # a sites.csv nobody may write beside: watch, but others cannot be told
+            log.warning("cannot write %s: %s", self.path, error)
+            return self
+        self.thread = threading.Thread(target=self._keep, name="running note", daemon=True)
+        self.thread.start()
+        return self
+
+    def _keep(self) -> None:
+        while not self.stop.wait(self.refresh):
+            try:
+                self._write()
+            except OSError as error:
+                log.warning("cannot write %s: %s", self.path, error)
+
+    def __exit__(self, *exc: object) -> None:
+        self.stop.set()
+        if self.thread is None:
+            return
+        self.thread.join()
+        try:
+            note = json.loads(self.path.read_text(encoding="utf-8"))
+            if note.get("computer") == self.computer and note.get("pid") == self.mine["pid"]:
+                self.path.unlink()
+        except (OSError, ValueError):
+            pass
+
+
 def default_state(sites: Path) -> Path:
     """Kept on this computer: a database in a synced folder is a database OneDrive breaks."""
     base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
@@ -478,7 +581,9 @@ def main(argv: Iterable[str] | None = None) -> int:
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     sites = load_sites(args.sites)
-    state = args.state or default_state(args.sites)
+    if problems := missing_paths(sites):
+        raise SystemExit(f"{args.sites}:\n  " + "\n  ".join(problems))
+    state =args.state or default_state(args.sites)
     state.mkdir(parents=True, exist_ok=True)
     _logging_to(state)
     for site in sites:
@@ -491,10 +596,12 @@ def main(argv: Iterable[str] | None = None) -> int:
         if site.plugin.is_relative_to(site.folder.resolve()):
             log.warning("%s: the plugin %s is in the bill folder: whoever can change that folder can run code here",
                         site.name, site.plugin)
-    with SingleInstance(state):
+    with SingleInstance(state), RunningElsewhere(args.sites):
         watcher = Watcher(sites, state, settle=args.settle, write_every=args.write_every,
                           quiet=args.quiet, retry=args.retry, attempts=args.attempts)
         log.info("Watching %d site(s); state in %s", len(sites), state)
+        for site in sites:
+            log.info("%s: %s -> %s", site.name, site.folder, site.master)
         try:
             if args.once:
                 watcher.run_once()
